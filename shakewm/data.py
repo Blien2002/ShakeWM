@@ -327,7 +327,7 @@ def create_synthetic(output, seconds=2.0, image_size=32):
                                   (yy * 4 + t * 30) % 255,
                                   ((xx + yy) * 2 + t * 10) % 255], -1).astype(np.uint8) for t in time])
         path = output / f"synthetic_{i}.npz"
-        np.savez_compressed(path, rgb=rgb, rgb_time=time, rgb_valid=np.ones(len(time), bool),
+        np.savez_compressed(path, rgb=rgb, rgb_wrist=np.flip(rgb, axis=2), rgb_time=time, rgb_valid=np.ones(len(time), bool),
                             imu=signal, imu_acquisition_time=it, imu_delivery_time=it + 0.005,
                             imu_live=it >= 0, end_time=np.asarray(end))
         manifest["episodes"].append({"id": f"synthetic_{i}", "path": path.name, "state_id": f"synthetic_state_{i}",

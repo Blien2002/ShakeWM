@@ -2,6 +2,7 @@
 import importlib
 import json
 from pathlib import Path
+from zipfile import is_zipfile
 import sys
 import torch
 from torch import nn
@@ -50,7 +51,7 @@ class MockTeacher(FrozenTeacher):
         return pooled @ self.projection
 
 
-def official_architecture(source_root=None):
+def official_architecture(source_root=None, giant=False):
     """Instantiate the hash-verified official ViT-B architecture without loading weights."""
     root = Path(source_root) if source_root else Path(__file__).resolve().parents[1] / "third_party/vjepa2"
     if not (root / "app/vjepa_2_1/models/vision_transformer.py").is_file():
@@ -62,7 +63,8 @@ def official_architecture(source_root=None):
     module = importlib.import_module("app.vjepa_2_1.models.vision_transformer")
     if not Path(module.__file__).resolve().is_relative_to(root.resolve()):
         raise RuntimeError("an unrelated app module shadows the pinned V-JEPA source")
-    return module.vit_base(patch_size=16, img_size=(384, 384), num_frames=64, tubelet_size=2,
+    factory = module.vit_giant_xformers if giant else module.vit_base
+    return factory(patch_size=16, img_size=(384, 384), num_frames=64, tubelet_size=2,
                            use_sdpa=True, use_SiLU=False, wide_SiLU=True, uniform_power=False,
                            use_rope=True, img_temporal_dim_size=1, interpolate_rope=True)
 
@@ -84,7 +86,7 @@ def clean_state(state):
 class OfficialTeacher(FrozenTeacher):
     """Frozen V-JEPA 2.1 EMA image encoder with strict checkpoint and shape checks."""
 
-    def __init__(self, checkpoint_path, device="cpu", expected_sha256=None):
+    def __init__(self, checkpoint_path, device="cpu", expected_sha256=None, giant=False):
         """Load the local EMA checkpoint and bind its checksum into the feature contract."""
         super().__init__()
         if checkpoint_path is None:
@@ -93,16 +95,17 @@ class OfficialTeacher(FrozenTeacher):
         if expected_sha256 is not None and sha != expected_sha256:
             raise ValueError("checkpoint checksum mismatch")
         self.device = torch.device(device)
-        self.encoder = official_architecture()
-        state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        if "ema_encoder" not in state:
-            raise ValueError("official ViT-B checkpoint must contain ema_encoder")
-        self.encoder.load_state_dict(clean_state(state["ema_encoder"]), strict=True)
+        self.encoder = official_architecture(giant=True) if giant else official_architecture()
+        state = torch.load(checkpoint_path, map_location="cpu", weights_only=True, mmap=is_zipfile(checkpoint_path))
+        key = "target_encoder" if giant else "ema_encoder"
+        if key not in state:
+            raise ValueError(f"official encoder checkpoint must contain {key}")
+        self.encoder.load_state_dict(clean_state(state[key]), strict=True)
         self.requires_grad_(False)
         self.to(self.device).eval()
-        self.contract = {"kind": "official_vjepa2_1_vit_base_384", "upstream_commit": UPSTREAM_COMMIT,
-                         "weight_sha256": sha, "checkpoint_key": "ema_encoder", "input_size": 256,
-                         "patches": 256, "feature_dim": 768, "grid": 16, "layer": "last_norm",
+        self.contract = {"kind": "official_vjepa2_1_vit_giant_384" if giant else "official_vjepa2_1_vit_base_384", "upstream_commit": UPSTREAM_COMMIT,
+                         "weight_sha256": sha, "checkpoint_key": key, "input_size": 256,
+                         "patches": 256, "feature_dim": 1408 if giant else 768, "grid": 16, "layer": "last_norm",
                          "extra_norm": False, "token_order": "row_major", "temporal_mode": "single_image_T1",
                          "preprocessing": "RGB [0,1]; require 256x256; ImageNet mean/std; no crop"}
 
@@ -117,6 +120,31 @@ class OfficialTeacher(FrozenTeacher):
         std = x.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
         # T=1 selects the official image branch, never bidirectional video features.
         z = self.encoder(((x - mean) / std).unsqueeze(2))
-        if tuple(z.shape) != (len(x), 256, 768) or not torch.isfinite(z).all():
+        if tuple(z.shape) != (len(x), 256, self.contract["feature_dim"]) or not torch.isfinite(z).all():
             raise RuntimeError("official 256px teacher shape/numeric contract failed")
         return z
+
+
+@torch.no_grad()
+def encode_tubelets(teacher, main, wrist):
+    """Encode each two-frame interval and camera independently. Return [T,2P,D]."""
+    import numpy as np
+
+    if main.dtype != np.uint8 or wrist.dtype != np.uint8 or main.shape != wrist.shape:
+        raise ValueError("expected matching uint8 main/wrist tubelets")
+    if main.ndim != 5 or main.shape[1] != 2 or main.shape[-1] != 3:
+        raise ValueError("expected [tubelets,2,height,width,3]")
+    frames = np.stack((main, wrist), axis=1)
+    x = torch.as_tensor(frames, device=teacher.device).flatten(0, 1).permute(0, 4, 1, 2, 3).float() / 255
+    if isinstance(teacher, MockTeacher):
+        z = teacher(x.mean(2))
+    else:
+        if x.shape[-2:] != (256, 256):
+            raise ValueError("official video input requires 256x256 frames")
+        mean = x.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1, 1)
+        std = x.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1, 1)
+        z = teacher.encoder((x - mean) / std)
+    expected = (2 * len(main), teacher.contract["patches"], teacher.contract["feature_dim"])
+    if z.shape != expected or not torch.isfinite(z).all():
+        raise ValueError("invalid tubelet teacher result")
+    return z.reshape(len(main), 2 * expected[1], expected[2]).float().cpu()

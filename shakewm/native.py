@@ -254,8 +254,9 @@ def read_native(path, camera="main"):
     profile = meta["imu"]["profile"]["output"]
     require(profile["sample_rate_hz"] == 200 and profile["delivery_delay_samples"] == 1, "IMU profile delay/rate mismatch")
     order = meta["cameras"]["order"]
-    require(camera in order and len(set(order)) == len(order), "missing/ambiguous camera")
-    camera_index = order.index(camera)
+    views = ["main", "wrist"] if camera == "both" else [camera]
+    require(all(view in order for view in views) and len(set(order)) == len(order), "missing/ambiguous camera")
+    indices = [order.index(view) for view in views]
     height, width = meta["cameras"]["resolution_hw"]
     # Verify all immutable native evidence bytes; do not import or execute collector code.
     for name, expected in m["files"].items():
@@ -322,7 +323,7 @@ def read_native(path, camera="main"):
     require(m["valid_frame_count"] == len(m["frames"]) == tick // 250 + 1, "native frame count/termination mismatch")
     require(cursor == tick // 25, "native IMU count/termination mismatch")
 
-    rgb, times = [], []
+    rgb, times, toppled = [], [], []
     def validate_frame(d, t):
         """Check a frame's timestamp, RGB payload, and delivered-IMU history window."""
         close(d["time_s"], t, "frame timestamp mismatch")
@@ -340,19 +341,28 @@ def read_native(path, camera="main"):
         close(row["time_s"], i / 20, "native RGB time grid mismatch")
         d = arrays(row["path"])
         validate_frame(d, i / 20)
-        rgb.append(d["rgb"][camera_index]); times.append(i / 20)
+        rgb.append(d["rgb"][indices]); times.append(i / 20)
+        if "toppled" in d:
+            require(d["toppled"].shape == () and d["toppled"].dtype == bool, "invalid per-frame toppling annotation")
+            toppled.append(bool(d["toppled"]))
     if term:
         terminal = arrays(term["terminal_state_path"])
         validate_frame(terminal, end_time)
         if term["terminal_is_regular_frame"]:
-            require(np.array_equal(terminal["rgb"][camera_index], rgb[-1]), "terminal regular RGB disagrees with final frame")
+            require(np.array_equal(terminal["rgb"][indices], rgb[-1]), "terminal regular RGB disagrees with final frame")
         # Off-grid terminal images remain native audit evidence; never snap them onto 10/20 Hz targets.
 
-    output = {"rgb": np.stack(rgb), "rgb_time": np.asarray(times, np.float64),
+    frames = np.stack(rgb)
+    output = {"rgb": frames[:, 0], "rgb_time": np.asarray(times, np.float64),
               "rgb_valid": np.ones(len(rgb), bool), "imu": imu["acquired_measurement"].astype(np.float32),
               "imu_acquisition_time": imu["acquisition_time_s"],
               "imu_delivery_time": imu["scheduled_delivery_time_s"],
               "imu_live": imu["acquisition_is_live"], "end_time": np.asarray(end_time, np.float64)}
+    if camera == "both":
+        output["rgb_wrist"] = frames[:, 1]
+        if toppled:
+            require(len(toppled) == len(frames), "incomplete per-frame toppling annotations")
+            output["toppled"] = np.asarray(toppled)
     audit = {"native_manifest_sha256": file_sha256(path), "native_files_checked": len(m["files"]),
              "frames": len(rgb), "acquisitions": cursor,
              "delivered_live": int(imu["delivered_is_live"].sum()),
@@ -385,7 +395,7 @@ def import_native(sources, output, plan_path=None, camera="main"):
     (output / "split_plan.json").write_text(json.dumps(plan, indent=2) + "\n")
     manifest = {"schema": "shakewm.manifest.v1", "source_schema": "shakebench.imu_wm.v1",
                 "synthetic": False, "data_origin": "native_simulator_recordings", "adapter_version": 1,
-                "camera": "third_person" if camera == "main" else "wrist", "split_plan_hash": digest_json(plan),
+                "camera": "third_person" if camera == "main" else camera, "split_plan_hash": digest_json(plan),
                 "episodes": []}
     audits = []
     for i, row in enumerate(plan["episodes"]):

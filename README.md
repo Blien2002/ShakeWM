@@ -1,5 +1,101 @@
 # ShakeWM
 
+ShakeWM 用冻结的 V-JEPA 2.1 双视角视频特征和台面 IMU 历史，联合预测下一个 100 ms 区间的**绝对视觉潜表征**与 **25 维物理激励**。默认训练配方为 `configs/physical.json`。10 步历史、3 步训练 rollout、10 步评测 rollout。在 Action Chunk 开始时可以直接使用两个预测头。
+
+## 运行
+
+从本仓库根目录运行。Python ≥3.10，PyTorch ≥2.5。正式 encoder 需要 timm。以下 CPU smoke 使用确定性的 mock encoder，贯通双视角缓存、训练、恢复和评测。
+
+```bash
+python -m pip install -e '.[encoder,test]'
+bash scripts/smoke_physical.sh runs/physical-smoke
+```
+
+正式训练从 ShakeBench 原生 lossless recording 导入。把命令中的源目录和权重路径换成实际位置。缓存目录必须是新目录。已有的单相机、单图缓存需要从双视角源视频重新编码。
+
+```bash
+python -m shakewm.cli import-native --source /path/to/native-recordings --camera both --output data/paired
+python -m shakewm.cli prepare-physics --config configs/physical.json --manifest data/paired/manifest.json \
+  --encoder official --encoder-checkpoint /path/to/vjepa2_1_vitb_dist_vitG_384.pt --device cuda --output cache/paired
+python -m shakewm.cli train --config configs/physical.json --cache cache/paired --device cuda \
+  --visual-checkpoint /path/to/shakewm-v0-or-v1.pt --output runs/physical
+python -m shakewm.cli eval --config configs/physical.json --cache cache/paired --device cuda \
+  --checkpoint runs/physical/latest.pt --split test --output runs/physical/test.json
+```
+
+有两种正式初始化路径。ViT-B 配方沿用上版 ShakeWM 的 768 维视觉空间与完整 16 层 predictor。直接使用 Meta 发布的 V-JEPA 2-AC 权重时，以上三个配置参数均改为 `configs/physical_ac.json`，encoder 使用 V-JEPA 2.1 `vjepa2_1_vitg_384.pt`，predictor 使用 `vjepa2-ac-vitg.pt`。该配方匹配 1408 维视觉特征和 24 层 AC predictor，包括 AC 原始 RoPE 频率排布及 LayerNorm epsilon。加载器检查输入投影、每个视觉块、归一化和输出头的键及尺寸。配置与权重须匹配。正式缓存绑定 teacher、文件校验和、特征顺序、归一化及离线窗口。恢复时用同一配置加 `--resume runs/physical/latest.pt`。[Meta 官方模型与权重](https://github.com/facebookresearch/vjepa2)
+
+## 输入、时钟与物理目标
+
+- 每个视角单独编码连续两帧，再按 main、wrist 顺序合并为 512 个视觉 patch。编码器一次只看一个 tubelet。两路共用冻结权重。预测器加入可学习的视角编码及时间／行／列 3D RoPE。单步输出形状为 `[B,512,768]`（ViT-B）。
+- 第一个完整区间为 (0, 0.1] 秒，对应 0.05、0.10 秒的 RGB，以及采集时刻 0.005…0.100 秒的 20 个 IMU 样本。监督按**采集时钟**定义。在线历史还须满足**交付时钟**，原生延迟为 5 ms，因此在 0.100 秒发出的动作还不能使用这个区间的完整物理特征。固定起点评测在历史完整交付后发起预测。时间缺口、无效帧和提前终止均有显式处理。
+- 物理输入 `a` 是传感器坐标系的三轴 specific force，单位 m/s²，角速度单位 rad/s。两个半窗按 1/200 秒做矩形积分。含重力的比力积分是冲量代理量，解释为世界系速度变化需要额外的姿态与重力补偿。
+
+| 组 | 按输出顺序列出的分量 | 维数 |
+| --- | --- | ---: |
+| 方向 | 每半窗的三轴比力积分、三轴角速度积分 | 12 |
+| 包络 | 六轴各自 RMS、合加速度峰值、合 jerk 峰值、合加速度 RMS、合角速度 RMS | 10 |
+| 频带 | 三轴加速度的单边周期图按轴求和，再积分到 [0,5)、[5,15)、[15,100] Hz | 3 |
+
+Jerk 使用窗内相邻样本的差分。后 13 项仅做一次 `log1p`，随后全部 25 项用训练 split 的逐维均值和标准差做 Z-score。合量 RMS 可由逐轴 RMS 推导。100 ms 的 FFT 原生频率间隔为 10 Hz，低频桶仅包含 DC，中频桶仅包含 10 Hz，高频桶从 20 Hz 起。频带结果是短窗能量代理量，单个窗口无法辨识 0–5 Hz 内的不同振动频率。
+
+## 预测器、训练和对照实验
+
+每层中，历史 IMU 和未来激励槽位都只能查询当前及更早的历史 IMU。IMU 隐层宽 25，每个物理向量通过同一个两层 MLP 进入模型。未来槽位在本层的输出生成缩放、偏移与门控，调制同一区间的视觉注意力。三组投影权重及偏置从零开始，预训练残差乘以 `1 + gate`。零步等价性是相对于相同双视角输入、位置和视觉掩码下的预训练视觉块。视觉 KV 在 rollout 中复用。
+
+Teacher forcing 与短 rollout 均监督绝对视觉潜变量与标准化物理向量，各自在 patch／维度内取平均。总损失为两项视觉 L1 之和，加上 0.1 倍的两项物理 L1。前 20% 优化步内，物理回灌使用真值的概率从 1 线性降到 0，视觉始终回灌预测。默认的 3 步 rollout 保留跨步梯度。
+
+离线预处理按窗口最大 Peak Jerk 打分，用训练窗口分数的 P50、P90 得到固定桶边界。最高桶对应训练分布的高冲击尾部。训练 `WeightedRandomSampler` 有放回抽样，每个非空桶有相等的期望采样质量。重复分数保持在同一桶。阈值与评测窗口独立，评测顺序遍历所有合格窗口。
+
+对同一个缓存和视觉初始化分别训练，给 `train` 和 `eval` 传相同的 `--ablation`，每个变体使用独立输出目录。
+
+| 选项 | 条件与预测 | 采样 |
+| --- | --- | --- |
+| `hist_concat` | 复用旧 V0 的原始 20×6 IMU 历史编码、拼接槽和未来占位符，预测绝对视觉特征 | 均匀 |
+| `impulse` | 12 维预积分监督，未来槽激励通过逐层加法注入视觉 | 均匀 |
+| `physical_uniform` | 25 维物理监督、未来槽和逐层 AdaLN-Zero | 均匀 |
+| `full`（默认配方） | 完整模型 | 动力学均衡 |
+| `oracle` | 单独训练，视觉调制和 rollout 回灌显式使用下一步真值物理特征 | 动力学均衡 |
+
+报告给出全集、高冲击窗口及有倾倒标注窗口的逐 horizon 样本数、视觉 L1、copy-last L1 和（有物理头时）标准化物理 L1。归一化 NPZ 可用逐 RGB 帧的布尔 `toppled` 标注真实倾倒；报告单列有标注的回合数。缺失标注时倾倒子集计数为 0，指标为 null。高冲击与倾倒分别报告。
+
+## 已验证范围
+
+五种配方在同一 synthetic split 走通了训练与评测，完整配方的连续训练和断点恢复得到了逐张量相同的参数。RTX 4090 上使用 SHA256 为 `848a77c33cc9e6649ed2119c9bea1e2c569bcdab9539ff3e7c02ccc2959ddf4d` 的官方 ViT-B/384 权重，对合成双相机视频完成编码，并以随机初始化的正式尺寸 predictor 完成一次 BF16 更新（B=1、C=10、训练 rollout=3）及 10 步 VLA 推理。ViT-g/AC 配方已对照官方权重清单核验 encoder 与视觉 predictor 各层形状，并用相同参数对比锁定版本的官方 ACBlock（FP32 最大绝对差 2.4×10⁻⁷）。真实 ShakeBench 全集、冲击及倾倒子集上的收益仍需正式训练和评测。
+
+## Dynamic VLA
+
+`history_at_chunk` 按 Action Chunk 的实际起始时刻选择已交付的连续历史，接受同一采集序列上的视觉 tensor、压缩后未标准化的 25 维向量、RGB 端点、最迟交付时刻和有效掩码。它返回 batch 化的历史与最后一个 RGB 端点。`DynamicVLAAdapter` 是供下游 Action Expert 训练的 PyTorch 接口。
+
+```python
+import torch
+from shakewm import ShakeWM
+from shakewm.config import ModelConfig
+from shakewm.tubelets import history_at_chunk
+from shakewm.vla import DynamicVLAAdapter
+
+ckpt = torch.load("runs/physical/latest.pt", map_location="cpu", weights_only=True)
+wm = ShakeWM(ModelConfig(**ckpt["config"]["model"])).eval()
+wm.load_state_dict(ckpt["model"])
+adapter = DynamicVLAAdapter(wm.config.feature_dim, action_dim=512, tokens=16)
+# 部署时另外加载下游已训练的 adapter 和 Action Expert 权重。
+z, p, end_time = history_at_chunk(
+    visual, compressed_physics, rgb_end_times, imu_ready_times, valid, chunk_start,
+    ckpt["config"]["data"]["context"], ckpt["normalization"],
+)
+chunk = adapter.start_chunk(wm, z, p, horizon=10)
+# 同一个 chunk 的各次 Action Expert 调用复用预测；索引 0 对应 (end_time,end_time+0.1]。
+conditioned_hidden = adapter(action_hidden, chunk, tubelet_indices)
+```
+
+`chunk.visual` 与 `chunk.physics` 是逐步预测。两层 Perceiver Resampler 将绝对视觉特征及其相对起点的差分压缩为 16–32 个 token，供 Action Expert 交叉注意力使用。物理通路按各动作 token 对应的未来区间施加 AdaLN-Zero。两个推理模块均无需 RGB decoder。现有 Conv decoder 保留为独立的离线工具；单图训练的 decoder 在双帧 video latent 上的重建质量需要单独评测。
+
+实现沿用仓库的原生数据校验、视觉块、teacher 和 checkpoint 接口。单向设计参考 [Fast-WAM MoT](https://github.com/yuantianyuan01/FastWAM/blob/main/src/fastwam/models/wan22/mot.py)，初始化参考 [DiT](https://github.com/facebookresearch/DiT/blob/main/models.py)，可学习查询压缩参考 [OpenFlamingo](https://github.com/mlfoundations/open_flamingo/blob/main/open_flamingo/src/helpers.py)。
+
+<details>
+<summary>旧版单视角基线与独立 RGB decoder 使用说明</summary>
+
+
 历史 RGB 与已交付 IMU 条件下的被动物体响应预测。冻结 V-JEPA 2.1 单图特征，自建块因果预测器；不接入策略动作或机器人/物体真值状态。
 
 当前交付：训练、固定起点评测、冻结特征缓存、保存恢复、CPU 单元测试和 synthetic smoke。**尚未跑真实预训练权重、真实采集数据或 GPU 验收；synthetic 结果不证明 IMU 收益。** 正式模型与 smoke 模型使用同一实现，配置分开。
@@ -168,3 +264,5 @@ copy-last reconstruction. This optional path requires the native-v2 checkpoint
 and validation interfaces in the supplied ShakeWM runtime; it fails explicitly
 when those interfaces are absent. It never updates the predictor or encoder
 and accepts only complete native-v2 checkpoints.
+
+</details>

@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 
 
+PHYSICAL_MODES = {"hist_concat", "impulse", "physical", "oracle"}
+
+
 @dataclass
 class ModelConfig:
     """Predictor dimensions and input mode for the ShakeWM transformer."""
@@ -19,13 +22,16 @@ class ModelConfig:
     mlp_ratio: int = 4
     # Select short+no-long IMU (v0), short+long IMU (v1), or RGB-only (none).
     imu_mode: str = "v0"
+    visual_family: str = "shakewm"
     # Recompute block activations during training to reduce peak memory.
     activation_checkpoint: bool = True
 
     def __post_init__(self):
         """Reject unsupported IMU modes and dimensions that cannot use 3D RoPE."""
-        if self.imu_mode not in {"v0", "v1", "none"}:
-            raise ValueError("imu_mode must be v0, v1 or none")
+        if self.visual_family not in {"shakewm", "vjepa2_ac"}:
+            raise ValueError("unknown visual predictor family")
+        if self.imu_mode not in {"v0", "v1", "none"} | PHYSICAL_MODES:
+            raise ValueError(f"unknown imu_mode {self.imu_mode}")
         if self.width % self.heads or self.width // self.heads < 6 or self.width // self.heads % 2:
             raise ValueError("RoPE requires an even head dimension >= 6")
         if min(self.grid, self.depth, self.feature_dim) < 1:
@@ -87,6 +93,9 @@ class TrainConfig:
     bf16: bool = True
     # Maximum global gradient norm before clipping.
     grad_clip: float = 1.0
+    physics_weight: float = 0.1
+    rollout_steps: int = 3
+    balanced_sampling: bool = True
 
 
 @dataclass
@@ -99,6 +108,11 @@ class Config:
 
     def __post_init__(self):
         """Validate settings that depend on more than one configuration section."""
+        if self.model.imu_mode in PHYSICAL_MODES:
+            if not 1 <= self.train.rollout_steps <= self.data.horizon or not 0 < self.train.physics_weight < float("inf"):
+                raise ValueError("invalid physical L1 weight or rollout length")
+            if (self.data.acquisition_hz, self.data.visual_hz, self.data.camera) != (20, 10, "both"):
+                raise ValueError("physical model requires dual-view 20 Hz acquisition and 10 Hz tubelets")
         if self.model.imu_mode == "v1" and self.data.eligibility != "v1":
             raise ValueError("V1 requires long-history eligible windows")
         if self.train.tbptt < 1 or self.train.steps < 1 or self.train.batch_size < 1:
@@ -108,7 +122,12 @@ class Config:
 
     def to_dict(self):
         """Return a JSON-serializable snapshot of all run settings."""
-        return asdict(self)
+        settings = asdict(self)
+        if self.model.imu_mode not in PHYSICAL_MODES:
+            del settings["model"]["visual_family"]
+            for key in ("physics_weight", "rollout_steps", "balanced_sampling"):
+                del settings["train"][key]
+        return settings
 
     @classmethod
     def load(cls, path):

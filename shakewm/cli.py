@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 import torch
 from torch.utils.data import default_collate
-from .config import Config, digest_json
+from .config import PHYSICAL_MODES, Config, digest_json
 from .data import WindowDataset, build_cache, create_synthetic, fit_normalization, read_manifest
 from .encoder import MockTeacher, OfficialTeacher
 from .engine import (evaluate, load_checkpoint, make_optimizer, save_checkpoint, seed_all,
@@ -18,6 +18,8 @@ def make_teacher(args, config):
     """Construct the configured synthetic or official frozen image encoder."""
     if args.encoder == "mock":
         return MockTeacher(config.model.grid, config.model.feature_dim, args.device)
+    if config.model.imu_mode in PHYSICAL_MODES and (config.model.grid, config.model.feature_dim) == (16, 1408):
+        return OfficialTeacher(args.encoder_checkpoint, args.device, args.encoder_sha256, giant=True)
     if (config.model.grid, config.model.feature_dim) != (16, 768):
         raise ValueError("official teacher requires production 256x768 feature dimensions")
     return OfficialTeacher(args.encoder_checkpoint, args.device, args.encoder_sha256)
@@ -39,24 +41,26 @@ def parser():
         native.add_argument("--output", required=True)
         if name == "import-native":
             native.add_argument("--split-plan")
-            native.add_argument("--camera", choices=["main", "wrist"], default="main")
-    for name in ["cache", "train", "eval"]:
+            native.add_argument("--camera", choices=["main", "wrist", "both"], default="main")
+    for name in ["prepare-physics", "cache", "train", "eval"]:
         s = sub.add_parser(name)
         s.add_argument("--config", required=True)
-        s.add_argument("--manifest", required=True)
+        s.add_argument("--manifest", required=name in {"prepare-physics", "cache"})
         s.add_argument("--output", required=True)
         s.add_argument("--device", default="cpu")
         s.add_argument("--threads", type=int, default=2)
         s.add_argument("--encoder", choices=["official", "mock"], default="official")
         s.add_argument("--encoder-checkpoint")
         s.add_argument("--encoder-sha256")
-        if name != "cache":
+        if name in {"train", "eval"}:
+            s.add_argument("--ablation", choices=["hist_concat", "impulse", "physical_uniform", "full", "oracle"])
             s.add_argument("--cache", help="Frozen feature cache; omit for online encoding")
-            s.add_argument("--normalization", required=True)
+            s.add_argument("--normalization", help="Legacy single-camera normalization")
             s.add_argument("--allow-mock-for-contract-test", action="store_true",
                            help="Explicitly diagnostic only: permit mock features on real recordings")
         if name == "train":
             s.add_argument("--resume")
+            s.add_argument("--visual-checkpoint", help="Initialize the physical model visual expert")
             s.add_argument("--stop-after", type=int, help="Stop early without changing the configured schedule")
         if name == "eval":
             s.add_argument("--checkpoint", required=True)
@@ -92,6 +96,25 @@ def main(argv=None):
     torch.set_num_threads(args.threads)
     config = Config.load(args.config)
     seed_all(config.train.seed)
+    if getattr(args, "ablation", None):
+        if config.model.imu_mode not in PHYSICAL_MODES:
+            raise ValueError("--ablation requires a physical config")
+        config.model.imu_mode = {"full": "physical", "physical_uniform": "physical"}.get(args.ablation, args.ablation)
+        config.train.balanced_sampling = args.ablation in {"full", "oracle"}
+    if config.model.imu_mode in PHYSICAL_MODES:
+        from .physical_engine import run
+        from .tubelets import prepare_cache
+        if args.command == "prepare-physics":
+            index = prepare_cache(args.manifest, args.output, make_teacher(args, config), config.data)
+            print(json.dumps({"episodes": len(index["episodes"]), "teacher": index["teacher"]}))
+            return
+        if args.command == "cache" or not args.cache:
+            raise ValueError("physical training/evaluation requires --cache from prepare-physics")
+        return run(args, config)
+    if args.command == "prepare-physics":
+        raise ValueError("prepare-physics requires a dual-view physical config")
+    if not args.manifest or (args.command != "cache" and not args.normalization):
+        raise ValueError("legacy run requires --manifest and train/eval also require --normalization")
     if args.command == "cache":
         teacher = make_teacher(args, config)
         index = build_cache(args.manifest, args.output, config.data, teacher)

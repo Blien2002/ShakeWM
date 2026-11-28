@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shakewm"
-version = "0.1.0"
-description = "Passive visual feature forecasting with causal historical IMU"
+version = "0.2.0"
+description = "Single-stage physical causal world model for exogenous vibration"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.5", "numpy>=1.24"]
 

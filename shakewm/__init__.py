@@ -1,3 +1,5 @@
-"""ShakeWM: frozen image features and passive causal IMU forecasting."""
+"""ShakeWM physical causal world model."""
 
-__version__ = "0.1.0"
+from .mot import PhysicalShakeWM as ShakeWM
+
+__version__ = "0.2.0"

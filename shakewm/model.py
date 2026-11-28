@@ -31,7 +31,7 @@ def rope_positions(blocks, grid, offset, device):
     return torch.stack([t, row.repeat(blocks), col.repeat(blocks)], -1)
 
 
-def rope(x, positions):
+def rope(x, positions, ac_layout=False):
     """Apply 3D rotary position embedding to time/row/column channel groups.
 
     `x` is `[batch, heads, tokens, head_dim]`; `positions` has one three-axis
@@ -42,13 +42,25 @@ def rope(x, positions):
     spatial = 2 * (dim // 6)
     # Give row and column equal even-sized groups; the remaining even channels encode time.
     sizes = [dim - 2 * spatial, spatial, spatial]
+    if ac_layout:
+        sizes = [spatial] * 3 + [dim - 3 * spatial]
     chunks = []
-    for part, pos, size in zip(x.split(sizes, -1), positions.T, sizes):
+    parts = x.split(sizes, -1)
+    for part, pos, size in zip(parts, positions.T, sizes):
         freq = 10000 ** (-torch.arange(0, size, 2, device=x.device, dtype=torch.float32) / size)
         angle = pos.float()[:, None] * freq
+        if ac_layout:
+            # The released V-JEPA 2-AC weights use repeated frequency vectors (upstream PR 15).
+            angle = angle.repeat(1, 2)
+            a, b = part.float().unflatten(-1, (-1, 2)).unbind(-1)
+            rotated = torch.stack((-b, a), -1).flatten(-2)
+            chunks.append((part * angle.cos() + rotated * angle.sin()).to(x.dtype))
+            continue
         a, b = part.float().unflatten(-1, (-1, 2)).unbind(-1)
         chunks.append(torch.stack([a * angle.cos() - b * angle.sin(),
                                    a * angle.sin() + b * angle.cos()], -1).flatten(-2).to(x.dtype))
+    if ac_layout:
+        chunks.append(parts[-1])
     return torch.cat(chunks, -1)
 
 
@@ -72,9 +84,10 @@ class KVCache:
 class Attention(nn.Module):
     """Multi-head self-attention evaluated one complete time block at a time."""
 
-    def __init__(self, width, heads):
+    def __init__(self, width, heads, ac_layout=False):
         """Create the combined Q/K/V projection and output projection."""
         super().__init__()
+        self.ac_layout = ac_layout
         self.heads = heads
         self.qkv = nn.Linear(width, width * 3)
         self.proj = nn.Linear(width, width)
@@ -89,7 +102,7 @@ class Attention(nn.Module):
         """
         b, n, d = x.shape
         q, k, v = self.qkv(x).reshape(b, n, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
-        q, k = rope(q, positions), rope(k, positions)
+        q, k = rope(q, positions, self.ac_layout), rope(k, positions, self.ac_layout)
         # Number of cached tokens before this call; used to align each query block's prefix.
         previous = 0 if old is None else old[0].shape[-2]
         if old is not None:
@@ -118,14 +131,22 @@ class Block(nn.Module):
     def __init__(self, config):
         """Build normalization, attention, and the configured-width MLP."""
         super().__init__()
-        self.norm1, self.norm2 = nn.LayerNorm(config.width), nn.LayerNorm(config.width)
-        self.attention = Attention(config.width, config.heads)
+        official_ac = config.visual_family == "vjepa2_ac"
+        eps = 1e-6 if official_ac else 1e-5
+        self.norm1, self.norm2 = nn.LayerNorm(config.width, eps), nn.LayerNorm(config.width, eps)
+        self.attention = Attention(config.width, config.heads, official_ac)
         self.mlp = nn.Sequential(nn.Linear(config.width, config.width * config.mlp_ratio), nn.GELU(),
                                  nn.Linear(config.width * config.mlp_ratio, config.width))
 
-    def forward(self, x, positions, old, tokens, reference=False):
+    def forward(self, x, positions, old, tokens, reference=False, modulation=None):
         """Apply one transformer block and return its updated K/V cache."""
-        y, kv = self.attention(self.norm1(x), positions, old, tokens, reference)
+        normalized = self.norm1(x)
+        if modulation is not None:
+            scale, shift, gate = modulation.unsqueeze(2).chunk(3, dim=-1)
+            normalized = (normalized.unflatten(1, (-1, tokens)) * (1 + scale) + shift).flatten(1, 2)
+        y, kv = self.attention(normalized, positions, old, tokens, reference)
+        if modulation is not None:
+            y = (y.unflatten(1, (-1, tokens)) * (1 + gate)).flatten(1, 2)
         x = x + y
         return x + self.mlp(self.norm2(x)), kv
 
